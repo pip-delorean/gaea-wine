@@ -1,0 +1,91 @@
+--- a/dlls/win32u/message.c
++++ b/dlls/win32u/message.c
+@@ -2863,6 +2863,18 @@
+         }
+     }
+ 
++    if (!eat_msg && hittest == HTCLIENT && !(get_window_long( msg->hwnd, GWL_EXSTYLE ) & WS_EX_NOACTIVATE))
++    {
++        if (msg->message == WM_LBUTTONDOWN || msg->message == WM_RBUTTONDOWN ||
++            msg->message == WM_MBUTTONDOWN || msg->message == WM_XBUTTONDOWN)
++            NtUserSetFocus( msg->hwnd );
++        else if ((msg->message == WM_MOUSEWHEEL || msg->message == WM_MOUSEHWHEEL) &&
++                 info.hwndActive &&
++                 NtUserGetAncestor( msg->hwnd, GA_ROOT ) == NtUserGetAncestor( info.hwndActive, GA_ROOT ) &&
++                 get_window_thread( msg->hwnd, NULL ) != get_window_thread( info.hwndActive, NULL ))
++            NtUserSetFocus( msg->hwnd );
++    }
++
+     /* send the WM_SETCURSOR message */
+ 
+     /* Windows sends the normal mouse message as the message parameter
+--- a/dlls/win32u/rawinput.c
++++ b/dlls/win32u/rawinput.c
+@@ -587,6 +587,25 @@
+     return -1;
+ }
+ 
++static void maybe_focus_rawinput_target( MSG *msg, const struct hardware_msg_data *msg_data )
++{
++    const RAWMOUSE *rawmouse;
++    HWND active, root, active_root;
++
++    if (msg_data->rawinput.type != RIM_TYPEMOUSE) return;
++    rawmouse = (const RAWMOUSE *)(msg_data + 1);
++    if (!(rawmouse->usButtonFlags & (RI_MOUSE_WHEEL | RI_MOUSE_HORIZONTAL_WHEEL))) return;
++    if (msg->wParam != RIM_INPUT) return;
++    if (get_window_long( msg->hwnd, GWL_EXSTYLE ) & WS_EX_NOACTIVATE) return;
++    if (!(active = get_active_window())) return;
++    root = NtUserGetAncestor( msg->hwnd, GA_ROOT );
++    active_root = NtUserGetAncestor( active, GA_ROOT );
++    if (!root || root != active_root) return;
++    if (get_window_thread( msg->hwnd, NULL ) == get_window_thread( active, NULL )) return;
++    if (NtUserWindowFromPoint( msg->pt.x, msg->pt.y ) != msg->hwnd) return;
++    NtUserSetFocus( msg->hwnd );
++}
++
+ BOOL process_rawinput_message( MSG *msg, UINT hw_id, const struct hardware_msg_data *msg_data )
+ {
+     struct user_thread_info *thread_info = get_user_thread_info();
+@@ -616,6 +635,7 @@
+         memcpy( tmp, msg_data, msg_data->size );
+         thread_info->rawinput = tmp;
+         msg->lParam = (LPARAM)hw_id;
++        if (msg->message == WM_INPUT) maybe_focus_rawinput_target( msg, msg_data );
+     }
+ 
+     msg->pt = point_phys_to_win_dpi( msg->hwnd, msg->pt );
+--- a/server/queue.c
++++ b/server/queue.c
+@@ -2092,6 +2092,21 @@
+     const void             *hid_report;
+ };
+ 
++/* check whether a rawinput target window belongs to the same input queue as foreground */
++static int is_rawinput_target_foreground( const struct rawinput_device *device, struct thread *foreground )
++{
++    struct thread *thread;
++    int ret = 0;
++
++    if (!device->target || !foreground || !foreground->queue) return 0;
++    if ((thread = get_window_thread( device->target )))
++    {
++        ret = thread->queue && thread->queue->input == foreground->queue->input;
++        release_object( thread );
++    }
++    return ret;
++}
++
+ /* check if process is supposed to receive a WM_INPUT message and eventually queue it */
+ static void queue_rawinput_message( struct desktop *desktop, struct process *process,
+                                     const struct rawinput_message *raw_msg )
+@@ -2125,7 +2140,8 @@
+     if (!device) return;
+ 
+     if (raw_msg->message == WM_INPUT_DEVICE_CHANGE && !(device->flags & RIDEV_DEVNOTIFY)) return;
+-    if (process != raw_msg->foreground->process)
++    if (process != raw_msg->foreground->process &&
++        !(raw_msg->message == WM_INPUT && is_rawinput_target_foreground( device, raw_msg->foreground )))
+     {
+         if (raw_msg->message == WM_INPUT && !(device->flags & RIDEV_INPUTSINK)) return;
+         wparam = RIM_INPUTSINK;

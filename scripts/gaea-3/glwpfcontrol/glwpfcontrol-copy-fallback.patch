@@ -1,0 +1,488 @@
+diff --git a/src/GLWpfControl/DXGLContext.cs b/src/GLWpfControl/DXGLContext.cs
+index c0674c5..abfd1a6 100644
+--- a/src/GLWpfControl/DXGLContext.cs
++++ b/src/GLWpfControl/DXGLContext.cs
+@@ -18,16 +18,19 @@ namespace OpenTK.Wpf
+     /// This contains the DirectX and OpenGL contexts used in this control.
+     internal sealed class DxGlContext : IDisposable 
+     {
+-        /// <summary>The DirectX context. This is basically the root of all DirectX state.</summary>
++        /// <summary>True when WGL_NV_DX_interop is unavailable and frames are copied through main memory.</summary>
++        public bool CopyMode { get; private set; }
++
++        /// <summary>The DirectX context. This is basically the root of all DirectX state. Zero handle in copy mode.</summary>
+         public DXInterop.IDirect3D9Ex DxContext { get; }
+ 
+-        /// <summary>The DirectX device handle. This is the graphics card we're running on.</summary> 
++        /// <summary>The DirectX device handle. This is the graphics card we're running on. Zero handle in copy mode.</summary>
+         public DXInterop.IDirect3DDevice9Ex DxDevice { get; }
+ 
+         /// <summary>The OpenGL Context. This is basically the root of all OpenGL state.</summary>
+         public IGraphicsContext GraphicsContext { get; }
+ 
+-        /// <summary>An OpenGL handle to the DirectX device. Created and used by the WGL_dx_interop extension.</summary>
++        /// <summary>An OpenGL handle to the DirectX device. Created and used by the WGL_dx_interop extension. Zero in copy mode.</summary>
+         public IntPtr GLDeviceHandle { get; }
+         
+         /// <summary>The GLFW window that provides the OpenGL context. Null if a context was provided externally.</summary>
+@@ -37,12 +40,35 @@ namespace OpenTK.Wpf
+         private readonly static DebugProc DebugProcCallback = Window_DebugProc;
+ #endif
+ 
++        /// <summary>
++        /// True when a probed entry point pointer is missing. Some drivers return
++        /// the sentinel values 1 and 2 instead of zero for unsupported functions.
++        /// </summary>
++        private static bool IsMissingProc(IntPtr proc)
++        {
++            return proc == IntPtr.Zero || proc == (IntPtr)1 || proc == (IntPtr)2;
++        }
++
+         public DxGlContext(GLWpfControlSettings settings)
+         {
+             // if the graphics context is null, we use the shared context.
+             if (settings.ContextToUse != null)
+             {
+                 GraphicsContext = settings.ContextToUse;
++
++                // An externally provided context carries no window handle, so the
++                // extension string cannot be probed through a device context here.
++                // Probe the interop entry points directly instead. Some drivers
++                // return 1 or 2 for unsupported functions, so those values count
++                // as missing. Without working interop we fall back to copying
++                // frames through main memory instead of failing.
++                IntPtr openDeviceProc = GLFW.GetProcAddress("wglDXOpenDeviceNV");
++                IntPtr registerObjectProc = GLFW.GetProcAddress("wglDXRegisterObjectNV");
++                if (IsMissingProc(openDeviceProc) || IsMissingProc(registerObjectProc))
++                {
++                    CopyMode = true;
++                    return;
++                }
+             }
+             else
+             {
+@@ -85,8 +111,10 @@ namespace OpenTK.Wpf
+ 
+                 if (hasNVDXInterop == false)
+                 {
+-                    Dispose();
+-                    throw new PlatformNotSupportedException("NV_DX_interop extension is not suppored. This extensions is currently needed for GLWpfControl to work.");
++                    // Fall back to copying frames through main memory instead of
++                    // failing. This is used on platforms without the extension,
++                    // such as Wine with an OpenGL driver that does not implement it.
++                    CopyMode = true;
+                 }
+ 
+ #if DEBUG
+@@ -94,6 +122,12 @@ namespace OpenTK.Wpf
+                 GL.Enable(EnableCap.DebugOutput);
+                 GL.Enable(EnableCap.DebugOutputSynchronous);
+ #endif
++
++                if (CopyMode)
++                {
++                    // No Direct3D is needed when frames are copied through main memory.
++                    return;
++                }
+             }
+ 
+             DXInterop.Direct3DCreate9Ex(DXInterop.DefaultSdkVersion, out DXInterop.IDirect3D9Ex dxContext);
+@@ -131,6 +165,24 @@ namespace OpenTK.Wpf
+             if (GLDeviceHandle == IntPtr.Zero)
+             {
+                 int error = DXInterop.GetLastError();
++                if (settings.ContextToUse != null)
++                {
++                    // An external context without working interop falls back to
++                    // copy mode instead of failing.
++                    CopyMode = true;
++                    if (DxDevice.Handle != IntPtr.Zero)
++                    {
++                        DxDevice.Release();
++                        DxDevice = default;
++                    }
++                    if (DxContext.Handle != IntPtr.Zero)
++                    {
++                        DxContext.Release();
++                        DxContext = default;
++                    }
++                    return;
++                }
++
+                 Dispose();
+                 throw new Win32Exception(error);
+             }
+@@ -174,7 +226,7 @@ namespace OpenTK.Wpf
+                     break;
+                 case DebugSource.DontCare:
+                 case DebugSource.DebugSourceApi:
+-                case DebugSource.DebugSourceWindowSystem:
++                case DebugSource.DebugSourceSystem:
+                 case DebugSource.DebugSourceShaderCompiler:
+                 case DebugSource.DebugSourceThirdParty:
+                 case DebugSource.DebugSourceOther:
+@@ -211,4 +263,4 @@ namespace OpenTK.Wpf
+         }
+ #endif
+     }
+-}
++}
+\ No newline at end of file
+diff --git a/src/GLWpfControl/GLWpfControl.cs b/src/GLWpfControl/GLWpfControl.cs
+index 655bd40..eb17ded 100644
+--- a/src/GLWpfControl/GLWpfControl.cs
++++ b/src/GLWpfControl/GLWpfControl.cs
+@@ -6,6 +6,7 @@ using System.Windows;
+ using System.Windows.Controls;
+ using System.Windows.Input;
+ using System.Windows.Media;
++using System.Windows.Media.Imaging;
+ using OpenTK.Wpf.Interop;
+ using System.Windows.Interop;
+ using OpenTK.Windowing.Common;
+@@ -111,6 +112,19 @@ namespace OpenTK.Wpf
+         [CLSCompliant(false)]
+         public IGraphicsContext? Context => _renderer?.GLContext;
+ 
++        /// <summary>
++        /// True when this control runs in CPU copy mode because the
++        /// WGL_NV_DX_interop extension is unavailable. In this mode each frame
++        /// is copied through main memory instead of being shared with Direct3D.
++        /// </summary>
++        public bool IsCopyMode => _renderer?.IsCopyMode ?? false;
++
++        /// <summary>
++        /// The bitmap displayed in copy mode, or null when the control uses the
++        /// Direct3D interop path or has not been started.
++        /// </summary>
++        public WriteableBitmap? CopyBitmap => _renderer?.CopyBitmap;
++
+         /// <summary>
+         /// If MSAA backbuffers can be created for this GLWpfControl.
+         /// If false any attempt to create an MSAA framebuffer will be ignored.
+diff --git a/src/GLWpfControl/GLWpfControlRenderer.cs b/src/GLWpfControl/GLWpfControlRenderer.cs
+index 05f31ca..b21745d 100644
+--- a/src/GLWpfControl/GLWpfControlRenderer.cs
++++ b/src/GLWpfControl/GLWpfControlRenderer.cs
+@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
+ using System.Windows;
+ using System.Windows.Interop;
+ using System.Windows.Media;
++using System.Windows.Media.Imaging;
+ using OpenTK.Graphics.OpenGL;
+ using OpenTK.Graphics.Wgl;
+ using OpenTK.Platform.Windows;
+@@ -15,7 +16,7 @@ using OpenTK.Wpf.Interop;
+ 
+ namespace OpenTK.Wpf
+ {
+-    /// <summary>Renderer that uses DX_Interop for a fast-path.</summary>
++    /// <summary>Renderer that uses DX_Interop for a fast-path, or copies frames through main memory when DX_Interop is unavailable.</summary>
+     internal sealed class GLWpfControlRenderer : IDisposable
+     {
+         private readonly Stopwatch _stopwatch = Stopwatch.StartNew();
+@@ -35,16 +36,22 @@ namespace OpenTK.Wpf
+         /// <summary>The number of Framebuffer MSAA samples.</summary>
+         public int Samples { get; private set; }
+ 
+-        /// <summary>The OpenGL Framebuffer width</summary>
+-        public int Width => D3dImage != null ? FramebufferWidth : 0;
++        /// <summary>The width of this buffer in pixels.</summary>
++        public int Width => IsAllocated ? FramebufferWidth : 0;
+ 
+-        /// <summary>The OpenGL Framebuffer height</summary>
+-        public int Height => D3dImage != null ? FramebufferHeight : 0;
++        /// <summary>The height of this buffer in pixels.</summary>
++        public int Height => IsAllocated ? FramebufferHeight : 0;
+ 
+         public IGraphicsContext? GLContext => _context.GraphicsContext;
+ 
++        /// <summary>True when frames are copied through main memory because WGL_NV_DX_interop is unavailable.</summary>
++        public bool IsCopyMode => _context.CopyMode;
++
+         public D3DImage? D3dImage { get; private set; }
+ 
++        /// <summary>The bitmap displayed in copy mode. Null when the Direct3D interop path is used.</summary>
++        public WriteableBitmap? CopyBitmap { get; private set; }
++
+         public DXInterop.IDirect3DSurface9 DxColorRenderTarget { get; private set; }
+ 
+         public IntPtr DxInteropColorRenderTargetRegisteredHandle { get; private set; }
+@@ -62,6 +69,13 @@ namespace OpenTK.Wpf
+ 
+         private TimeSpan _lastFrameStamp;
+ 
++        private byte[]? CopyReadBuffer;
++        private byte[]? CopyFlipBuffer;
++        private bool CopyOpaque;
++
++        /// <summary>True when framebuffer resources are allocated.</summary>
++        private bool IsAllocated => D3dImage != null || CopyBitmap != null;
++
+         public GLWpfControlRenderer(GLWpfControlSettings settings)
+         {
+             _context = new DxGlContext(settings);
+@@ -75,7 +89,7 @@ namespace OpenTK.Wpf
+             int newWidth = (int)Math.Ceiling(width * dpiScaleX);
+             int newHeight = (int)Math.Ceiling(height * dpiScaleY);
+ 
+-            if (D3dImage == null || FramebufferWidth != newWidth || FramebufferHeight != newHeight || Samples != samples)
++            if (IsAllocated == false || FramebufferWidth != newWidth || FramebufferHeight != newHeight || Samples != samples)
+             {
+                 ReleaseFramebufferResources();
+ 
+@@ -85,26 +99,30 @@ namespace OpenTK.Wpf
+                     FramebufferHeight = newHeight;
+                     Samples = samples;
+ 
+-                    IntPtr dxColorRenderTargetShareHandle = IntPtr.Zero;
+-                    _context.DxDevice.CreateRenderTarget(
+-                        FramebufferWidth,
+-                        FramebufferHeight,
+-                        format,
+-                        MultisampleType.D3DMULTISAMPLE_NONE,
+-                        0,
+-                        false,
+-                        out DXInterop.IDirect3DSurface9 dxColorRenderTarget,
+-                        ref dxColorRenderTargetShareHandle);
+-                    DxColorRenderTarget = dxColorRenderTarget;
+-
+-                    bool success;
+-                    success = Wgl.DXSetResourceShareHandleNV(DxColorRenderTarget.Handle, dxColorRenderTargetShareHandle);
+-                    if (success == false)
++                    if (_context.CopyMode == false)
+                     {
+-                        Debug.WriteLine("Failed to set resource share handle for color render target.");
++                        IntPtr dxColorRenderTargetShareHandle = IntPtr.Zero;
++                        _context.DxDevice.CreateRenderTarget(
++                            FramebufferWidth,
++                            FramebufferHeight,
++                            format,
++                            MultisampleType.D3DMULTISAMPLE_NONE,
++                            0,
++                            false,
++                            out DXInterop.IDirect3DSurface9 dxColorRenderTarget,
++                            ref dxColorRenderTargetShareHandle);
++                        DxColorRenderTarget = dxColorRenderTarget;
++
++                        bool success;
++                        success = Wgl.DXSetResourceShareHandleNV(DxColorRenderTarget.Handle, dxColorRenderTargetShareHandle);
++                        if (success == false)
++                        {
++                            Debug.WriteLine("Failed to set resource share handle for color render target.");
++                        }
+                     }
+ 
+ #if DEBUG
++                    if (_context.CopyMode == false)
+                     {
+                         DxColorRenderTarget.GetDesc(out DXInterop.D3DSURFACE_DESC desc);
+ 
+@@ -118,15 +136,36 @@ namespace OpenTK.Wpf
+                     GLSharedFramebufferHandle = GL.GenFramebuffer();
+ 
+                     GLSharedColorTextureHandle = GL.GenTexture();
+-                    DxInteropColorRenderTargetRegisteredHandle = Wgl.DXRegisterObjectNV(
+-                        _context.GLDeviceHandle,
+-                        DxColorRenderTarget.Handle,
+-                        (uint)GLSharedColorTextureHandle,
+-                        (uint)TextureTarget.Texture2D,
+-                        WGL_NV_DX_interop.AccessReadWrite);
+-                    if (DxInteropColorRenderTargetRegisteredHandle == IntPtr.Zero)
++                    if (_context.CopyMode)
+                     {
+-                        Debug.WriteLine($"Could not register color render target. 0x{DXInterop.GetLastError():X8}");
++                        // Give the shared texture normal storage instead of aliasing a
++                        // Direct3D surface. The rendered frame is read back from it.
++                        int prevTexture2D = GL.GetInteger(GetPName.TextureBinding2D);
++                        GL.BindTexture(TextureTarget.Texture2D, GLSharedColorTextureHandle);
++                        GL.TexImage2D(
++                            TextureTarget.Texture2D,
++                            0,
++                            PixelInternalFormat.Rgba8,
++                            FramebufferWidth,
++                            FramebufferHeight,
++                            0,
++                            OpenTK.Graphics.OpenGL.PixelFormat.Bgra,
++                            PixelType.UnsignedByte,
++                            IntPtr.Zero);
++                        GL.BindTexture(TextureTarget.Texture2D, prevTexture2D);
++                    }
++                    else
++                    {
++                        DxInteropColorRenderTargetRegisteredHandle = Wgl.DXRegisterObjectNV(
++                            _context.GLDeviceHandle,
++                            DxColorRenderTarget.Handle,
++                            (uint)GLSharedColorTextureHandle,
++                            (uint)TextureTarget.Texture2D,
++                            WGL_NV_DX_interop.AccessReadWrite);
++                        if (DxInteropColorRenderTargetRegisteredHandle == IntPtr.Zero)
++                        {
++                            Debug.WriteLine($"Could not register color render target. 0x{DXInterop.GetLastError():X8}");
++                        }
+                     }
+ 
+                     GL.BindFramebuffer(FramebufferTarget.Framebuffer, GLSharedFramebufferHandle);
+@@ -161,7 +200,7 @@ namespace OpenTK.Wpf
+                     }
+                     else
+                     {
+-                        // We don't need this renderbuffer for non MSAA rendering.
++                        // We don't need this renderbuffer for non-MSAA rendering.
+                         // - Noggin_bops 2025-07-03
+                         // GL.RenderbufferStorage(RenderbufferTarget.Renderbuffer, RenderbufferStorage.Rgba8, FramebufferWidth, FramebufferHeight);
+                     }
+@@ -217,7 +256,18 @@ namespace OpenTK.Wpf
+                     GL.BindRenderbuffer(RenderbufferTarget.Renderbuffer, prevRenderbuffer);
+                     GL.BindFramebuffer(FramebufferTarget.Framebuffer, prevFramebuffer);
+ 
+-                    D3dImage = new D3DImage(96.0 * dpiScaleX, 96.0 * dpiScaleY);
++                    if (_context.CopyMode)
++                    {
++                        // Display a WPF bitmap instead of a Direct3D image.
++                        CopyOpaque = format != Format.A8R8G8B8;
++                        CopyBitmap = new WriteableBitmap(FramebufferWidth, FramebufferHeight, 96.0 * dpiScaleX, 96.0 * dpiScaleY, PixelFormats.Bgra32, null);
++                        CopyReadBuffer = new byte[FramebufferWidth * FramebufferHeight * 4];
++                        CopyFlipBuffer = new byte[FramebufferWidth * FramebufferHeight * 4];
++                    }
++                    else
++                    {
++                        D3dImage = new D3DImage(96.0 * dpiScaleX, 96.0 * dpiScaleY);
++                    }
+ 
+                     TranslateTransform = new TranslateTransform(0, height);
+                     FlipYTransform = new ScaleTransform(1, -1);
+@@ -232,11 +282,14 @@ namespace OpenTK.Wpf
+         {
+             _context.GraphicsContext.MakeCurrent();
+ 
+-            if (D3dImage != null)
++            if (IsAllocated)
+             {
+-                Wgl.DXUnregisterObjectNV(_context.GLDeviceHandle, DxInteropColorRenderTargetRegisteredHandle);
++                if (D3dImage != null)
++                {
++                    Wgl.DXUnregisterObjectNV(_context.GLDeviceHandle, DxInteropColorRenderTargetRegisteredHandle);
+ 
+-                DxColorRenderTarget.Release();
++                    DxColorRenderTarget.Release();
++                }
+ 
+                 GL.DeleteFramebuffer(GLSharedFramebufferHandle);
+                 GL.DeleteTexture(GLSharedColorTextureHandle);
+@@ -247,11 +300,14 @@ namespace OpenTK.Wpf
+             }
+ 
+             D3dImage = null;
++            CopyBitmap = null;
++            CopyReadBuffer = null;
++            CopyFlipBuffer = null;
+         }
+ 
+         public void Render(DrawingContext drawingContext)
+         {
+-            if (D3dImage == null)
++            if (IsAllocated == false)
+             {
+                 return;
+             }
+@@ -262,6 +318,12 @@ namespace OpenTK.Wpf
+             TimeSpan deltaT = curFrameStamp - _lastFrameStamp;
+             _lastFrameStamp = curFrameStamp;
+ 
++            if (CopyBitmap != null)
++            {
++                RenderCopy(drawingContext, deltaT);
++                return;
++            }
++
+             // Lock the interop object, DX calls to the framebuffer are no longer valid
+             D3dImage.Lock();
+             D3dImage.SetBackBuffer(System.Windows.Interop.D3DResourceType.IDirect3DSurface9, DxColorRenderTarget.Handle, true);
+@@ -312,10 +374,84 @@ namespace OpenTK.Wpf
+             drawingContext.Pop();
+         }
+ 
++        /// <summary>
++        /// Renders one frame in copy mode. The scene is drawn into the OpenGL
++        /// framebuffer, the result is read back into main memory and handed to
++        /// WPF as a bitmap. Used when WGL_NV_DX_interop is unavailable.
++        /// </summary>
++        private void RenderCopy(DrawingContext drawingContext, TimeSpan deltaT)
++        {
++            GL.BindFramebuffer(FramebufferTarget.Framebuffer, GLFramebufferHandle);
++            GL.Viewport(0, 0, FramebufferWidth, FramebufferHeight);
++            GLRender?.Invoke(deltaT);
++
++            if (Samples > 1)
++            {
++                // Resolve from the multisampled framebuffer into the shared texture.
++                GL.BindFramebuffer(FramebufferTarget.DrawFramebuffer, GLSharedFramebufferHandle);
++                GL.BindFramebuffer(FramebufferTarget.ReadFramebuffer, GLFramebufferHandle);
++                GL.BlitFramebuffer(0, 0, FramebufferWidth, FramebufferHeight, 0, 0, FramebufferWidth, FramebufferHeight, ClearBufferMask.ColorBufferBit, BlitFramebufferFilter.Nearest);
++            }
++
++            // This framebuffer holds the resolved image in both cases.
++            int readFramebuffer = Samples > 1 ? GLSharedFramebufferHandle : GLFramebufferHandle;
++            GL.BindFramebuffer(FramebufferTarget.Framebuffer, readFramebuffer);
++
++            CopyToBitmap();
++
++            GL.BindFramebuffer(FramebufferTarget.Framebuffer, 0);
++            GLAsyncRender?.Invoke();
++
++            // The bitmap is flipped vertically during the copy, so it is drawn without transforms.
++            drawingContext.DrawImage(CopyBitmap, new Rect(0, 0, CopyBitmap.Width, CopyBitmap.Height));
++        }
++
++        /// <summary>
++        /// Reads the bound framebuffer back into main memory and writes it,
++        /// flipped vertically, into the display bitmap.
++        /// </summary>
++        private void CopyToBitmap()
++        {
++            byte[] read = CopyReadBuffer!;
++            byte[] flip = CopyFlipBuffer!;
++
++            GL.ReadPixels(0, 0, FramebufferWidth, FramebufferHeight, OpenTK.Graphics.OpenGL.PixelFormat.Bgra, PixelType.UnsignedByte, read);
++
++            int stride = FramebufferWidth * 4;
++            for (int y = 0; y < FramebufferHeight; y++)
++            {
++                int sourceOffset = (FramebufferHeight - 1 - y) * stride;
++                int targetOffset = y * stride;
++
++                if (CopyOpaque)
++                {
++                    for (int x = 0; x < FramebufferWidth; x++)
++                    {
++                        int sourceIndex = sourceOffset + x * 4;
++                        int targetIndex = targetOffset + x * 4;
++
++                        flip[targetIndex] = read[sourceIndex];
++                        flip[targetIndex + 1] = read[sourceIndex + 1];
++                        flip[targetIndex + 2] = read[sourceIndex + 2];
++                        flip[targetIndex + 3] = 255;
++                    }
++                }
++                else
++                {
++                    for (int i = 0; i < stride; i++)
++                    {
++                        flip[targetOffset + i] = read[sourceOffset + i];
++                    }
++                }
++            }
++
++            CopyBitmap!.WritePixels(new Int32Rect(0, 0, FramebufferWidth, FramebufferHeight), flip, stride, 0);
++        }
++
+         public void Dispose()
+         {
+             ReleaseFramebufferResources();
+             _context.Dispose();
+         }
+     }
+-}
++}
+\ No newline at end of file
