@@ -1,6 +1,6 @@
 # Gaea 3.0 on Linux with Wine/Proton and Heroic
 
-Tested with Gaea 3.0.0.3000 Community, GE-Proton11-7 (proton-cachyos-11.0 behaves the same), and Heroic Games Launcher with umu/pressure-vessel. With these fixes the UI, 3D viewport, GPU HIP previews/renders, license window, and community Build Runner work.
+Tested with Gaea 3.0.0.3000 Community, GE-Proton11-7 (proton-cachyos-11.0 behaves the same), and Heroic Games Launcher with umu/pressure-vessel. With these fixes the UI, 3D viewport, GPU HIP previews/renders, license window, and Swarm builds with GPU compute on the AMD Radeon RX 6900 XT work.
 
 ## Problems and fixes
 
@@ -75,13 +75,13 @@ In Gaea's Compute preferences, enable the GPU backend (`AdaptiveCpp/GpuDiscrete/
 
 - 3D viewport: open a project. The viewport should render terrain through the copy-mode fallback.
 - GPU compute: launch with `-verbose` or check the session log for `Executing ... on device: AMD Radeon RX 6900 XT (HIP)`.
-- Community build runner:
+- Swarm build: use the Build Runner helper (it sets `ACPP_RT_NO_JIT_CACHE_POPULATION=1`, `WINEDLLPATH`, and cleans host .NET variables):
 
 ```bash
 ./scripts/gaea-3/run-build-runner.sh 'Z:\path\to\project.terrain'
 ```
 
-This opens the `Gaea - Swarm Build Runner` window; click Execute Build. It runs CPU and GPU builds and writes `Export.exr`, `Mesher.obj`, and `report.txt`. The helper sets `ACPP_RT_NO_JIT_CACHE_POPULATION=1`, `WINEDLLPATH`, and cleans host .NET variables. Set `WINE_BIN`, `PROTON_DIR`, or `GAEA_DIR` if your paths differ from the defaults. Standalone `Gaea.Swarm.exe` is not usable in the Community edition.
+This opens the `Gaea - Swarm Build Runner` window; click Execute Build. Swarm builds are confirmed to work on the AMD Radeon RX 6900 XT: GPU builds complete with zero failed nodes and write `Export.exr`, `Mesher.obj`, and `report.txt`. Set `WINE_BIN`, `PROTON_DIR`, or `GAEA_DIR` if your paths differ from the defaults. Standalone `Gaea.Swarm.exe` is not usable in the Community edition.
 
 ## Known limitations
 
