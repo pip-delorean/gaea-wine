@@ -44,6 +44,7 @@ The Gaea 3.0 viewport fix replaces one bundled file in the Gaea install, `GLWpfC
 | `scripts/gaea-2/wine-viewport-input/` | Patches and builds Wine 11.23 so viewport pan, zoom, and wheel work after main-window focus changes. |
 | `scripts/gaea-2/sigguard/` | Builds the `LD_PRELOAD` signal-stack guard that prevents GPU Swarm deadlocks. |
 | `scripts/gaea-2/run-swarm.sh` | Runs `Gaea.Swarm.exe` with the GPU shim, signal guard, and required environment. |
+| `scripts/gaea-2/activate.sh` | Calls `Gaea.exe -activate <key>` through the Gaea 2 Wine environment when the GUI license dialog fails. |
 | `scripts/gaea-3/glwpfcontrol/` | Builds the patched `GLWpfControl.dll` from upstream source and installs it with a backup. |
 | `scripts/gaea-3/license-fix.sh` | Installs Wine's builtin WMI helper and sets the registry value needed by the license window. |
 | `scripts/gaea-3/run-build-runner.sh` | Launches `Gaea.exe -build` with the required environment for the Swarm Build Runner. |

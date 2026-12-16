@@ -90,6 +90,18 @@ In Gaea, open the Compute preferences and enable both the CPU backend and the `A
 
 Set `WINE_BIN` or `GAEA_DIR` in the environment if you want a different Wine binary or Gaea install path. `GAEA_HIP_SHIM_LOG` and `SIGGUARD_LOG` are optional diagnostics for tracing HIP calls and preserved signal stacks.
 
+## License activation
+
+Gaea 2's GUI licensing dialogs don't always work cleanly under Wine. The Manage License key-entry path can fail with `System.InvalidCastException: Specified cast is not valid.` The CLI form `Gaea.exe -activate <key>` bypasses that dialog and talks to the license server directly. `scripts/gaea-2/activate.sh` runs that command with the Gaea 2 prefix and the same shim, signal guard, and environment variables used in the Heroic setup:
+
+```bash
+./scripts/gaea-2/activate.sh 'XXXX-XXXX-XXXX-XXXX'
+```
+
+Close Gaea first. Set `WINE_BIN`, `WINEPREFIX`, or `GAEA_DIR` if your paths differ from the defaults. The script requires the HIP shim and signal guard from step 2, and the key appears in the process list while Gaea runs.
+
+> **Note:** Repeated failed activation attempts can get your IP address blocked by the license server. Run the script only with your real key, and don't retry it in a loop.
+
 ## Known limitations
 
 - GPU and CPU builds can differ slightly in color output (for example `Export.exr`) due to floating-point backend differences.
